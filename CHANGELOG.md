@@ -8,3 +8,4 @@ All notable changes to KAVRA are documented here. Versioning follows the rules i
 - Project specification (`spec.md`)
 - Repository folder structure
 - Apache-2.0 license
+- README

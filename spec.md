@@ -380,6 +380,7 @@ In an AI project, behavior is not determined by code alone. The following also l
 
 ```
 kavra/                      repository root
+├── README.md               project overview for visitors
 ├── spec.md                 this document
 ├── LICENSE                 Apache-2.0
 ├── CHANGELOG.md
