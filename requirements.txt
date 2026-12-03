@@ -1,0 +1,2 @@
+# KAVRA dependencies — all versions pinned with ==
+# Add a package only after it is approved (see spec.md §0).

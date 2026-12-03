@@ -1,0 +1,465 @@
+# KAVRA — Project Specification
+
+> **Kavrar** — Turkish for *"it grasps"*: both the object and the command.
+> A 3D robot arm simulated in MuJoCo that understands natural-language commands and carries them out using AI running fully locally on a Mac.
+
+- **Project:** KAVRA
+- **Arm model:** A1 (based on Franka Emika Panda, 7 joints + gripper)
+- **Repository:** Open source, public on GitHub
+- **License:** Apache-2.0 (`LICENSE`); third-party files keep their own licenses (`third_party/`)
+- **Status:** Planning — no code yet
+- **Last updated:** 2026-12-03
+
+---
+
+## 0. Working rules for agents
+
+Most of the code in this project is written by AI agents. **All decisions are made by the project owner.** Every agent reading this file follows these rules:
+
+1. **Don't decide — ask.** Do not make decisions on your own about architecture, library choice, folder structure, model choice, API design, or anything that conflicts with this document. Present options and a recommendation, then wait for approval.
+2. **Stay in scope.** Only do the work in scope for the version being worked on (see §7). Do not add work belonging to later versions "while you're at it".
+3. **Ask before adding a dependency.** If a new package is needed, propose it with a reason. Once approved, add it to `requirements.txt` with a pinned version (`==`).
+4. **Don't write code for a topic whose open decision (§11) is not yet closed.**
+5. **"Done" is proven by a test.** A version only counts as done when a test or demo script demonstrating its done-criterion (§7) runs successfully.
+6. **Write portable code.** No absolute paths, usernames, or machine-specific settings. All paths are relative to the repository root. The project must be clonable and runnable on any machine that meets the requirements (§2).
+7. **Determinism.** Anything random (scene layout, object placement, evaluation) is driven by an explicit seed. Same seed → same scene.
+8. **Keep this document current.** Every decision is recorded in §10 (Decision log) with its date. When a version is finished, it is checked off in §7.
+
+---
+
+## 1. Goals
+
+- Learn and implement the fundamentals of robotics (kinematics, control, trajectories) in 3D simulation.
+- Control the arm with **natural language**: "put the notebooks on the shelf", "tidy up the desk".
+- Run all AI **locally** (edge AI): no cloud, no internet required (once models are downloaded).
+- Produce **measurable, comparable metrics** and **3D video** on every run (see §6).
+- Be a documented open-source project that others can install and run on their own Mac.
+
+### Out of scope (for now)
+
+- Real hardware
+- Cloud LLM APIs
+- Reinforcement learning and imitation learning
+- Platforms other than Apple Silicon (MLX and Core ML are required)
+
+---
+
+## 2. Requirements and setup
+
+### Requirements
+
+| Item | Value |
+|---|---|
+| Hardware | Apple Silicon Mac (M1 or later) |
+| RAM | 16 GB minimum |
+| OS | **macOS 14 (Sonoma) or later** |
+| Python | 3.12 |
+
+The macOS floor is the highest minimum among the dependencies. It is set by MLX (wheels from macOS 14); MuJoCo, coremltools and NumPy support macOS 11+. Re-check when a dependency is added or upgraded.
+
+### Setup
+
+The project works with any Python virtual environment. Standard flow:
+
+```bash
+git clone https://github.com/ssevindikx/KAVRA.git kavra
+cd kavra
+python3.12 -m venv .venv
+source .venv/bin/activate
+pip install -r requirements.txt
+```
+
+- `requirements.txt` is at the repository root; all versions are pinned (`==`).
+- The code makes no assumptions about which virtual environment it runs in.
+- Model weights are not stored in the repository; they are downloaded on first run (method: see K8).
+
+### Reference hardware
+
+Published metrics are measured on the machine below. Results from other machines can be compared against it.
+
+| Item | Value |
+|---|---|
+| Machine | MacBook Air M4, 16 GB RAM (fanless) |
+| OS | macOS 27 |
+| Python | 3.12 |
+
+**Memory budget:** Targeting 16 GB, the LLM gets at most ~6–8 GB. 4-bit quantized 3–8B models are targeted; 14B and above are not used.
+
+**Thermals:** Fanless machines throttle under sustained heavy load. The design is inference-oriented. Metric reports therefore also record measurement duration and repetition count.
+
+---
+
+## 3. Technology stack
+
+| Layer | Technology | Runs on |
+|---|---|---|
+| Physics simulation | **MuJoCo** (Python bindings) | CPU |
+| Arm model | Franka Emika Panda from **MuJoCo Menagerie** (Apache-2.0) | — |
+| Language model | **MLX** (`mlx-lm`) | GPU |
+| Vision | **Core ML** (object detection) | Neural Engine |
+| Math | NumPy | CPU |
+| Video | MuJoCo offscreen rendering + `imageio[ffmpeg]` (H.264 MP4) | CPU/GPU |
+
+**Design principle:** The work is split across Apple Silicon's three compute units: physics on the CPU, language on the GPU, vision on the Neural Engine, so none of them slows down the others. The metrics (§6) also show the effect of this split.
+
+---
+
+## 4. Architecture
+
+The system is layered. Upper layers are slow and "smart"; lower layers are fast and deterministic. **The LLM never controls the joints directly.**
+
+```
+User: "put the notebooks on the shelf"
+   │
+   ▼
+[1] Planner (MLX LLM)              ~1 Hz       → structured actions (JSON)
+   │
+   ▼
+[2] Validator                                    → rejects actions that don't match the schema or are unsafe
+   │
+   ▼
+[3] Skill layer                                  → pick, place, drop_in, move_to, ...
+   │
+   ▼
+[4] Motion: inverse kinematics + trajectory     → target joint angles
+   │
+   ▼
+[5] Control                        ~500–1000 Hz → joint commands
+   │
+   ▼
+[6] MuJoCo simulation ──→ Video recording (§6)
+   │
+   └──→ State / perception (from the simulator first, from the camera after v0.9) ──→ feedback to [1]
+
+All layers ──→ Metrics collector (§6)
+```
+
+### Contract between the LLM and the arm
+
+- The LLM produces **tool calls / JSON**, not free text. Example:
+  `{"action": "pick", "object": "pen_2"}`
+- Every output is validated against a schema before it reaches the arm. Invalid output → the arm does not move, and the error is fed back to the LLM.
+- The exact tool (action) list is defined in v0.6 (see K10).
+
+---
+
+## 5. Arm and scene
+
+### 5.1 Arm model: A1
+
+- **Base:** Franka Emika Panda, the `franka_emika_panda` model from MuJoCo Menagerie
+- **Joints:** 7 revolute joints + 2-finger gripper
+- **Gripper:** maximum opening ~80 mm (constrains object sizes, see §5.2)
+- **Reach:** ~855 mm; most dexterous between ~30 and ~70 cm from the base (constrains scene layout, see §5.2)
+- **License:** Apache-2.0. The model files are copied into `third_party/` unchanged, together with their license and source commit (see `third_party/README.md`). KAVRA never modifies them.
+- **Lighting:** the Menagerie robot XMLs contain no lights; KAVRA's scene defines its own.
+
+**What 7 joints mean:** The arm is **redundant**: the same end-effector pose can be reached with more than one joint configuration. Inverse kinematics is therefore solved **numerically with a Jacobian-based method**, not analytically (see K6). The extra degree of freedom can be used to avoid joint limits and singularities.
+
+**Model generations:**
+
+| Model | Description | Status |
+|---|---|---|
+| **A1** | Franka Panda, simulation | Selected |
+| Later | Not defined yet | — |
+
+The letter denotes the robot type (**A** = Arm); the number denotes the arm generation.
+
+### 5.2 Scene: the messy desk
+
+The arm is **mounted on a desk**. The desk is cluttered with everyday objects scattered at random. The task is to tidy it up: notebooks → shelf, writing tools → pen holder, trash → bin.
+
+#### Coordinate frame
+
+- Origin `(0, 0, 0)`: the arm's base, on the desk surface.
+- **x** points forward (towards the front edge / main camera), **y** points left, **z** points up.
+- All positions below are in metres.
+
+#### Desk and arm mount
+
+| Item | Value |
+|---|---|
+| Desk size | 1.20 × 0.80 m, height 0.75 m (floor to surface) |
+| Desk extent | x ∈ [-0.15, 0.65], y ∈ [-0.60, 0.60] |
+| Arm mount | centre of the back edge, at the origin, facing +x |
+
+#### Fixed elements
+
+| Element | Position (x, y) | Distance from base | Size | Notes |
+|---|---|---|---|---|
+| Shelf | (0.10, +0.48) | ~0.49 m | 0.30 × 0.20 m board, 0.15 m above the desk | Notebooks are **stacked flat** on it |
+| Pen holder | (0.15, -0.45) | ~0.47 m | cylinder, inner diameter 0.09 m, height 0.10 m | Wide opening leaves margin when lowering a pen vertically |
+| Trash bin | (0.45, -0.40) | ~0.60 m | desktop bin, opening 0.20 × 0.20 m, height 0.20 m | Trash is dropped from above; no precise placement needed |
+
+**Fixed elements do not vary with the seed** (until at least v1.0). Only the scattered objects are randomized, so that failures can be attributed to the arm's skill rather than to the layout. A "hard mode" with randomized fixed elements may be added later.
+
+```
+                 back edge
+  ┌────────────────────[ARM]────────────────────┐  x = -0.15
+  │                  (0, 0)                     │
+  │  ┌──────────┐                    ┌──┐       │
+  │  │  SHELF   │                    │PH│       │  x ≈ 0.10–0.15
+  │  └──────────┘                    └──┘       │
+  │         · ·  ·    ·   ·  ·    pen holder    │
+  │      ·   ╭─────────────────╮   ·  ┌─────┐   │
+  │        · │   CLUTTER ZONE  │ ·    │ BIN │   │  x ≈ 0.45
+  │      ·   ╰─────────────────╯   ·  └─────┘   │
+  └─────────────────────────────────────────────┘  x = 0.65
+   y = +0.60 (left)                     y = -0.60 (right)
+                 front edge (main camera side)
+```
+
+#### Scattered objects
+
+| Category | Count per seed | Geometry | Size | Mass |
+|---|---|---|---|---|
+| Notebook | 2–3 | box | 0.065 × 0.10 m, thickness 0.015–0.025 m | 60–120 g |
+| Pen | 2–3 | cylinder | diameter 0.009 m, length 0.14 m | 10 g |
+| Pencil | 1–2 | hexagonal prism | diameter 0.008 m, length 0.17 m | 6 g |
+| Crumpled paper (trash) | 2–3 | ellipsoid | 0.04–0.06 m | 5 g |
+| Drink can (trash) | 1–2 | cylinder, upright or lying on its side | diameter 0.066 m, height 0.12 m | 15 g (empty) |
+
+Total: **8–13 objects per seed.** Colors are randomized within each category (needed for commands such as "put the blue notebook on the shelf").
+
+#### Randomization rules
+
+- Count, color, position and yaw (0–360°) of every scattered object come from the **seed**. Same seed → identical desk.
+- Clutter zone: **0.35–0.70 m** from the base, within **±55°** of the +x axis.
+- Clearance: at least 0.08 m from fixed elements and at least 0.02 m between objects at spawn.
+- Objects are spawned resting on the desk surface (no stacking at spawn).
+
+#### Geometry and grasping
+
+- Objects use **primitive shapes** (box, cylinder, ellipsoid, prism) for stable, fast physics. Mesh visuals for the demo video may be added later (K20); collision shapes stay primitive.
+- **Notebooks** are pocket-sized (0.065 m wide) so a flat-lying notebook can be grasped **from above across its width** with the ~80 mm gripper: the fingers go down along both long edges. Realistic-sized notebooks (e.g. push-to-edge grasping) are a possible later "hard mode".
+- **Pens** must be reoriented to vertical before being lowered into the pen holder (K19).
+- **Trash** is grasped and dropped into the bin.
+
+---
+
+## 6. Outputs: metrics and video
+
+Every run produces two kinds of shareable output.
+
+### 6.1 Metrics
+
+Every measurement is saved as a **self-describing report**, so that results from different machines can be compared.
+
+**What is measured:**
+
+| Group | Metric | Unit |
+|---|---|---|
+| Task | Success rate on the command test set | % / "18/25" |
+| Task | Objects correctly put away / total objects | % |
+| Task | Time per object | s |
+| Task | Latency from command to motion start | ms |
+| Task | Time from command to task completion | s |
+| LLM | Time to first token (TTFT) | ms |
+| LLM | Generation speed | tokens/s |
+| LLM | Peak memory usage | GB |
+| Simulation | Real-time factor (sim time / wall-clock time) | × |
+| Simulation | Control loop frequency | Hz |
+| Vision (v0.9+) | Inference time per frame, FPS | ms, FPS |
+| Energy | Average power (package; CPU, GPU, ANE separately if possible) | W |
+| Energy | Energy per command | J |
+
+**Every report also includes:** machine model, chip, RAM, macOS version, Python and dependency versions, KAVRA version, LLM model and quantization, scene seed(s), date, repetition count, and **whether video recording was on**.
+
+**Official benchmarks are run with video recording off**, since rendering and encoding consume CPU, GPU and energy.
+
+**Format:** Machine-readable JSON plus a human-readable Markdown table (exact format: see K13). Energy measurement method: see K14.
+
+**Reproducibility:** Benchmarks run with fixed seeds, the fixed command set, and a single command. Anyone can run the same command on their own Mac and get their own report. Benchmarks run over **multiple seeds** (multiple random desks) so that results don't depend on one lucky layout.
+
+### 6.2 3D video
+
+The simulation is rendered offscreen and saved as MP4. No screen recording, so output quality is identical and reproducible on every machine.
+
+| Setting | Development | Demo |
+|---|---|---|
+| Resolution | 1280 × 720 | **1920 × 1080** |
+| FPS | 30 | 30 (60 for slow motion if needed) |
+| Format | MP4, H.264 | MP4, H.264 |
+| Anti-aliasing | off | on (MSAA 4×) |
+
+- **Library:** `imageio[ffmpeg]`. It ships its own ffmpeg binary via pip, so no system ffmpeg/Homebrew is needed. (Approved; pinned in `requirements.txt` when first used.)
+- **Codec:** H.264 for universal playback. H.265 is not used.
+- **Frames are tied to simulation time, not wall-clock time:** one frame every 1/FPS seconds of simulated time. Video speed is therefore identical on fast and slow machines, and the same seed produces the same video everywhere.
+- **Offscreen buffer:** MuJoCo's default offscreen framebuffer is 640 × 480. The scene must raise it (`<visual><global offwidth offheight>`) to at least the demo resolution, and set `offsamples` for MSAA.
+- **Cameras (v0.1):**
+  - `main`: in front of the desk, slightly above, 3/4 view. Used for the demo.
+  - `top`: straight down over the desk. Used for debugging; candidate input for vision in v0.9.
+  - A wrist camera may be added later.
+- **Overlay** (the command, the LLM's plan, live metrics) belongs to v1.0 (K20).
+
+### Distribution across the roadmap
+
+| Version | Output |
+|---|---|
+| v0.1 | Video recording (raw, no overlay) |
+| v0.4 | Simulation metrics |
+| v0.6 | LLM metrics, energy measurement, command test set score, first report format |
+| v0.9 | Vision metrics |
+| v1.0 | Full benchmark with a single command + demo video with overlay |
+
+---
+
+## 7. Roadmap
+
+Each minor version is one step on the roadmap. A version is finished only when its **done-criterion** is demonstrated by a test or demo.
+
+### Phase 1: Foundations (no AI)
+
+| Version | Scope | Done-criterion | Status |
+|---|---|---|---|
+| v0.1 | Desk scene + Panda + seeded clutter generator + video recording | The arm is shown mounted on the desk with shelf, pen holder, bin and randomly scattered objects; the same seed gives the same desk; joints can be moved by hand; a short MP4 is saved | ☐ |
+| v0.2 | Forward kinematics (7 joints) | End-effector position and orientation computed by KAVRA match MuJoCo's values to mm precision | ☐ |
+| v0.3 | Inverse kinematics (Jacobian-based) | The end-effector reaches a given target pose without violating joint limits (tolerance: see K6) | ☐ |
+| v0.4 | Trajectory + control + simulation metrics | The arm moves smoothly from A to B and holds its pose against gravity; real-time factor is reported | ☐ |
+| v0.5 | Gripper + scripted tidying | One object from each category (notebook, pen, trash) is picked up and put in its correct place, with no drops | ☐ |
+
+### Phase 2: Language (MLX)
+
+| Version | Scope | Done-criterion | Status |
+|---|---|---|---|
+| v0.6 | Local LLM + tool calling + metrics report | "Throw the crumpled paper in the trash" → the arm does it; LLM and energy metrics appear in the report | ☐ |
+| v0.7 | Sequential, categorical and relative commands | "Put all the notebooks on the shelf", "put the leftmost pen in the pen holder" work | ☐ |
+| v0.8 | Feedback loop | If an object is dropped or a grasp fails, the model notices and retries | ☐ |
+
+### Phase 3: Vision (Core ML)
+
+| Version | Scope | Done-criterion | Status |
+|---|---|---|---|
+| v0.9 | Virtual camera + Core ML object detection | Object positions and categories come from the camera, not from the simulator; vision metrics appear in the report | ☐ |
+| **v1.0** | End-to-end + benchmark + demo video + README | "Tidy up the desk" works on random desks; one command produces the report and the video; installation verified on a clean machine following the setup instructions | ☐ |
+
+### Afterwards (not yet planned)
+
+- Voice commands (Whisper on MLX)
+- Teaching a skill with RL
+- Real hardware
+
+---
+
+## 8. Versioning
+
+### Two separate axes
+
+| Axis | Meaning | Example |
+|---|---|---|
+| Arm model | Physical design | A1 |
+| Software version | What the code can do (SemVer) | v0.6.0 |
+
+Written together: **KAVRA-A1 · v0.6**
+
+### SemVer rules
+
+- `0.x.y`: development phase, interfaces may change
+- **MINOR** (0.3 → 0.4): a roadmap step is completed
+- **PATCH** (0.4.0 → 0.4.1): a fix or improvement within the same step
+- **1.0.0**: first full end-to-end demo
+
+### Versioned things besides code
+
+In an AI project, behavior is not determined by code alone. The following also live in files and are tracked by git:
+
+1. **System prompt and tool schema.** Kept in separate files (`prompts/`), never embedded in code as strings.
+2. **Model configuration.** Model name, quantization and generation parameters are written in a config file (`configs/`).
+3. **Command test set.** A list of commands with their expected outcomes (`eval/`). Run on every version and the score recorded. Starts with v0.6.
+4. **Dependencies.** Pinned in `requirements.txt` (`==`).
+5. **Reference metric reports.** For every version, the report from the reference hardware is kept (`reports/`), so improvements or regressions between versions are visible.
+
+### Records
+
+- `CHANGELOG.md`: what was added and what was learned in each version
+- Git tags: `vX.Y.Z` for each version
+
+---
+
+## 9. Repository layout
+
+```
+kavra/                      repository root
+├── spec.md                 this document
+├── LICENSE                 Apache-2.0
+├── CHANGELOG.md
+├── requirements.txt        pinned dependencies
+├── .gitignore
+├── kavra/                  Python package
+│   ├── sim/                scene loading, seeded clutter generator, simulation loop
+│   ├── kinematics/         forward and inverse kinematics
+│   ├── control/            trajectories and controllers
+│   ├── skills/             pick, place, drop_in, ...
+│   ├── llm/                MLX planner and action validator
+│   ├── vision/             camera and Core ML detection
+│   ├── metrics/            metric collection and reports
+│   └── video/              offscreen rendering and MP4 export
+├── assets/scene/           KAVRA's own MJCF: desk, shelf, pen holder, bin, objects
+├── third_party/            unmodified third-party assets with their licenses
+│   └── mujoco_menagerie/franka_emika_panda/
+├── configs/                model and scene configuration
+├── prompts/                system prompt and tool schema
+├── eval/                   command test set
+├── scripts/                entry points (view, record, benchmark, ...)
+├── tests/                  tests proving each version's done-criterion
+├── reports/                reference metric reports (committed)
+└── outputs/                per-run videos and reports (git-ignored)
+```
+
+New top-level folders require approval (§0, rule 1).
+
+---
+
+## 10. Decision log
+
+| Date | Decision |
+|---|---|
+| 2026-12-03 | Project name **KAVRA**, first arm model **A1** |
+| 2026-12-03 | Simulator: **MuJoCo**, 3D |
+| 2026-12-03 | AI fully local: **MLX** for language, **Core ML** for vision |
+| 2026-12-03 | Main interaction: **natural-language commands** |
+| 2026-12-03 | Phase order: foundations → language → vision |
+| 2026-12-03 | Agents write the code; the project owner makes the decisions |
+| 2026-12-03 | A1 = **Franka Emika Panda** (MuJoCo Menagerie, Apache-2.0). *Supersedes the earlier decision to write a 3-joint arm from scratch in MJCF.* |
+| 2026-12-03 | Project is **open source**, public repository on GitHub |
+| 2026-12-03 | The project is portable: no machine-specific paths or virtual environment assumptions |
+| 2026-12-03 | Outputs: shareable **metric reports** (time, speed, energy, performance) and **3D video** |
+| 2026-12-03 | **K2 closed:** minimum macOS 14, set by MLX; re-checked when dependencies change |
+| 2026-12-03 | **K3 closed:** the project owner copies the Panda files from MuJoCo Menagerie into `third_party/` unchanged, with the license and source commit recorded |
+| 2026-12-03 | **K4 closed:** repository layout as in §9 |
+| 2026-12-03 | Scene: **messy desk**. Arm mounted on a desk, seeded random clutter; notebooks → shelf, pens → pen holder, trash → bin |
+| 2026-12-03 | Specification is written in **English** |
+| 2026-12-03 | **K1 closed:** project license is **Apache-2.0** |
+| 2026-12-03 | Panda files copied from Menagerie commit `fb36886` (2026-11-02), verified by blob hash |
+| 2026-12-03 | **K5 closed:** scene layout as in §5.2; fixed elements do not vary with the seed |
+| 2026-12-03 | **K15 closed:** video settings as in §6.2 (720p dev / 1080p demo, 30 FPS, H.264, `imageio[ffmpeg]`, sim-time frames, official benchmarks with video off) |
+| 2026-12-03 | **K18 closed:** primitive collision shapes; pocket-sized notebooks grasped from above across their width |
+
+---
+
+## 11. Open decisions
+
+Must be closed before the related version. Agents present options and a recommendation; they do not decide.
+
+| # | Topic | Related version | Status |
+|---|---|---|---|
+| K1 | Project license | Start | **Closed** → Apache-2.0 |
+| K2 | Minimum macOS version | Start | **Closed** → macOS 14 |
+| K3 | How the Panda model enters the repository | v0.1 | **Closed** → copied into `third_party/` |
+| K4 | Folder and module structure | v0.1 | **Closed** → §9 |
+| K5 | Scene layout | v0.1 | **Closed** → §5.2 |
+| K6 | IK method (e.g. damped least squares), use of redundancy, position/orientation tolerance | v0.3 | Open |
+| K7 | Control method: the model's built-in position actuators, or torque + our own PID? | v0.4 | Open |
+| K8 | How model weights are downloaded and stored | v0.6 | Open |
+| K9 | LLM model (family, size, quantization) | v0.6 | Open |
+| K10 | Tool (action) list and JSON schema | v0.6 | Open |
+| K11 | Command interface: terminal or a simple UI? | v0.6 | Open |
+| K12 | Command test set format and success criterion | v0.6 | Open |
+| K13 | Exact metric report format and storage location | v0.4 | Open |
+| K14 | Energy measurement method (e.g. `powermetrics` requires admin rights; tools that don't need it also exist) and its accuracy | v0.6 | Open |
+| K15 | Video settings and library | v0.1 | **Closed** → §6.2 |
+| K16 | Object detection model and Core ML conversion path | v0.9 | Open |
+| K17 | v1.0 demo scenario | v1.0 | Open |
+| K18 | Object geometry and notebook grasping | v0.1, v0.5 | **Closed** → §5.2 |
+| K19 | Pen → pen holder: reorienting the pen to vertical, pen holder opening size, tolerance | v0.5 | Open |
+| K20 | v1.0 visual polish: video overlay scope, mesh visuals for objects | v1.0 | Open |

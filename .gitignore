@@ -1,0 +1,22 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# Run outputs (videos, per-run reports). Reference reports live in reports/.
+outputs/
+
+# Downloaded model weights / caches
+models/
+*.mlpackage
+*.mlmodel
+
+# macOS
+.DS_Store
+Icon?
+
+# Editors
+.vscode/
+.idea/
