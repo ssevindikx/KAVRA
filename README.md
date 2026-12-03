@@ -24,21 +24,28 @@ The arm is mounted on a desk cluttered with notebooks, pens, pencils, crumpled p
 
 The LLM never drives the joints directly. Fast, deterministic robotics code does that. The system is layered:
 
-```
-"put the notebooks on the shelf"
-        │
-        ▼
-  Planner (local LLM, MLX)        → structured actions (JSON)
-        ▼
-  Validator                        → rejects invalid or unsafe actions
-        ▼
-  Skills                           → pick, place, drop_in, ...
-        ▼
-  Inverse kinematics + trajectory  → target joint angles
-        ▼
-  Controller                       → joint commands
-        ▼
-  MuJoCo simulation ──→ state / camera ──→ back to the planner
+```mermaid
+flowchart TD
+    U(["<i>put the notebooks on the shelf</i>"])
+    P["<b>Planner</b><br/>local LLM · MLX · GPU"]
+    V["<b>Validator</b><br/>rejects invalid or unsafe actions"]
+    S["<b>Skills</b><br/>pick · place · drop_in"]
+    M["<b>Motion</b><br/>inverse kinematics + trajectory"]
+    C["<b>Controller</b><br/>~500–1000 Hz · CPU"]
+    SIM["<b>MuJoCo simulation</b><br/>CPU"]
+    VIS["<b>Perception</b><br/>Core ML · Neural Engine"]
+    OUT[("Metrics report<br/>+ 3D video")]
+
+    U --> P
+    P -->|"actions (JSON)"| V
+    V --> S
+    S --> M
+    M -->|"target joint angles"| C
+    C -->|"joint commands"| SIM
+    SIM -->|"state / camera frames"| VIS
+    VIS -->|"objects and positions"| P
+    SIM -.-> OUT
+    P -.-> OUT
 ```
 
 The work is spread across the three compute units of Apple Silicon:
