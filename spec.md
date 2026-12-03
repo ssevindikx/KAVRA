@@ -18,11 +18,11 @@ Most of the code in this project is written by AI agents. **All decisions are ma
 
 1. **Don't decide — ask.** Do not make decisions on your own about architecture, library choice, folder structure, model choice, API design, or anything that conflicts with this document. Present options and a recommendation, then wait for approval.
 2. **Stay in scope.** Only do the work in scope for the version being worked on (see §7). Do not add work belonging to later versions "while you're at it".
-3. **Ask before adding a dependency.** If a new package is needed, propose it with a reason. Once approved, add it to `requirements.txt` with a pinned version (`==`).
+3. **Ask before adding a dependency.** If a new package is needed, propose it with a reason. Once approved, add it in two places: a compatible range in `pyproject.toml` (`dependencies`) and an exact pin (`==`) in `requirements.txt`. Development-only tools go to `requirements-dev.txt` (pinned).
 4. **Don't write code for a topic whose open decision (§11) is not yet closed.**
 5. **"Done" is proven by a test.** A version only counts as done when a test or demo script demonstrating its done-criterion (§7) runs successfully.
 6. **Write portable code.** No absolute paths, usernames, or machine-specific settings. All paths are relative to the repository root. The project must be clonable and runnable on any machine that meets the requirements (§2).
-7. **Determinism.** Anything random (scene layout, object placement, evaluation) is driven by an explicit seed. Same seed → same scene.
+7. **Determinism.** Anything random (scene layout, object placement, evaluation) is driven by an explicit seed. Same seed → same initial scene. Do not claim more determinism than §6.3 allows.
 8. **Keep this document current.** Every decision is recorded in §10 (Decision log) with its date. When a version is finished, it is checked off in §7.
 
 ---
@@ -67,9 +67,14 @@ cd kavra
 python3.12 -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt
+pip install -e .
 ```
 
-- `requirements.txt` is at the repository root; all versions are pinned (`==`).
+For development (lint and tests), install `requirements-dev.txt` instead of `requirements.txt`.
+
+- **`pyproject.toml`** makes KAVRA an installable package and declares **compatible version ranges**.
+- **`requirements.txt`** pins **exact versions** (`==`) for reproducible runs and benchmarks. `requirements-dev.txt` adds pinned development tools.
+- The two must agree: every pin in `requirements.txt` must fall inside the range in `pyproject.toml`.
 - The code makes no assumptions about which virtual environment it runs in.
 - Model weights are not stored in the repository; they are downloaded on first run (method: see K8).
 
@@ -96,11 +101,18 @@ Published metrics are measured on the machine below. Results from other machines
 | Physics simulation | **MuJoCo** (Python bindings) | CPU |
 | Arm model | Franka Emika Panda from **MuJoCo Menagerie** (Apache-2.0) | — |
 | Language model | **MLX** (`mlx-lm`) | GPU |
-| Vision | **Core ML** (object detection) | Neural Engine |
+| Vision | **Core ML** (object detection) | Neural Engine preferred; Core ML decides (§6.4) |
 | Math | NumPy | CPU |
 | Video | MuJoCo offscreen rendering + `imageio[ffmpeg]` (H.264 MP4) | CPU/GPU |
 
-**Design principle:** The work is split across Apple Silicon's three compute units: physics on the CPU, language on the GPU, vision on the Neural Engine, so none of them slows down the others. The metrics (§6) also show the effect of this split.
+**Design intent (a hypothesis, not a guarantee):** the work is spread across Apple Silicon's three compute units: physics on the CPU, language on the GPU, vision on the Neural Engine. The units are not independent, however:
+
+- They share the same **unified memory bandwidth**, and LLM token generation is largely bandwidth-bound.
+- On a fanless machine they share the same **thermal budget**.
+- MuJoCo **rendering** (video, camera images) also runs on the GPU, alongside the LLM.
+- Core ML may not place the detector on the Neural Engine at all (§6.4).
+
+How much they slow each other down is therefore **measured, not assumed** (§6.5, experiment E1).
 
 ---
 
@@ -129,7 +141,7 @@ User: "put the notebooks on the shelf"
    ▼
 [6] MuJoCo simulation ──→ Video recording (§6)
    │
-   └──→ State / perception (from the simulator first, from the camera after v0.9) ──→ feedback to [1]
+   └──→ State / perception (from the simulator first, from the camera from v0.12) ──→ feedback to [1]
 
 All layers ──→ Metrics collector (§6)
 ```
@@ -140,6 +152,13 @@ All layers ──→ Metrics collector (§6)
   `{"action": "pick", "object": "pen_2"}`
 - Every output is validated against a schema before it reaches the arm. Invalid output → the arm does not move, and the error is fed back to the LLM.
 - The exact tool (action) list is defined in v0.6 (see K10).
+
+### Simulation while the planner runs
+
+- **Default: the simulation pauses** while the LLM is generating. Simulated time does not advance, so the arm's behavior does not depend on how fast the LLM is. This keeps benchmarks repeatable across machines and models.
+- LLM latency is measured separately in wall-clock time (§6.1).
+- **Optional real-time mode** (e.g. for demo videos): the simulation keeps running and the arm holds its pose while the LLM thinks.
+- Every report records which mode was used.
 
 ---
 
@@ -181,7 +200,7 @@ The arm is **mounted on a desk**. The desk is cluttered with everyday objects sc
 |---|---|
 | Desk size | 1.20 × 0.80 m, height 0.75 m (floor to surface) |
 | Desk extent | x ∈ [-0.15, 0.65], y ∈ [-0.60, 0.60] |
-| Arm mount | centre of the back edge, at the origin, facing +x |
+| Arm mount | on the desk's centreline, **0.15 m in from the back edge** (this point is the origin), facing +x |
 
 #### Fixed elements
 
@@ -195,8 +214,8 @@ The arm is **mounted on a desk**. The desk is cluttered with everyday objects sc
 
 ```
                  back edge
-  ┌────────────────────[ARM]────────────────────┐  x = -0.15
-  │                  (0, 0)                     │
+  ┌─────────────────────────────────────────────┐  x = -0.15
+  │                  [ARM] (0, 0)               │  x = 0
   │  ┌──────────┐                    ┌──┐       │
   │  │  SHELF   │                    │PH│       │  x ≈ 0.10–0.15
   │  └──────────┘                    └──┘       │
@@ -224,15 +243,24 @@ Total: **8–13 objects per seed.** Colors are randomized within each category (
 #### Randomization rules
 
 - Count, color, position and yaw (0–360°) of every scattered object come from the **seed**. Same seed → identical desk.
-- Clutter zone: **0.35–0.70 m** from the base, within **±55°** of the +x axis.
-- Clearance: at least 0.08 m from fixed elements and at least 0.02 m between objects at spawn.
+- **Clutter zone** is defined as the intersection of:
+  1. an annulus **0.35–0.70 m** from the base, within **±55°** of the +x axis;
+  2. the desk surface **inset by 0.05 m** from every edge (x ≤ 0.60, |y| ≤ 0.55);
+  3. **minus** the footprint of every fixed element grown by a **0.08 m** clearance.
+- The trash bin (≈0.60 m, ≈−42°) and parts of the shelf and pen holder footprints lie inside the annulus; rule 3 excludes them **by design**.
+- Objects keep at least 0.02 m from each other at spawn. An object's whole footprint, not just its centre, must lie inside the clutter zone.
 - Objects are spawned resting on the desk surface (no stacking at spawn).
 
 #### Geometry and grasping
 
 - Objects use **primitive shapes** (box, cylinder, ellipsoid, prism) for stable, fast physics. Mesh visuals for the demo video may be added later (K20); collision shapes stay primitive.
 - **Notebooks** are pocket-sized (0.065 m wide) so a flat-lying notebook can be grasped **from above across its width** with the ~80 mm gripper: the fingers go down along both long edges. Realistic-sized notebooks (e.g. push-to-edge grasping) are a possible later "hard mode".
-- **Pens** must be reoriented to vertical before being lowered into the pen holder (K19).
+- **Pens and pencils** (K19, the hardest skill):
+  1. grasp the pen from above, **near one end**, across its diameter;
+  2. rotate the wrist so the pen hangs **vertically** below the fingers;
+  3. move above the pen holder and lower until the pen's lower end is inside the opening;
+  4. release.
+  - **Fallback:** if the v0.5 success rate for pens stays below a threshold (value set with the v0.5 test, approved by the owner), pens go to a **flat pen tray** instead and the upright pen holder becomes a later "hard mode".
 - **Trash** is grasped and dropped into the bin.
 
 ---
@@ -259,17 +287,17 @@ Every measurement is saved as a **self-describing report**, so that results from
 | LLM | Peak memory usage | GB |
 | Simulation | Real-time factor (sim time / wall-clock time) | × |
 | Simulation | Control loop frequency | Hz |
-| Vision (v0.9+) | Inference time per frame, FPS | ms, FPS |
+| Vision (v0.11+) | Inference time per frame, FPS, **compute unit actually used** | ms, FPS, CPU/GPU/ANE |
 | Energy | Average power (package; CPU, GPU, ANE separately if possible) | W |
 | Energy | Energy per command | J |
 
-**Every report also includes:** machine model, chip, RAM, macOS version, Python and dependency versions, KAVRA version, LLM model and quantization, scene seed(s), date, repetition count, and **whether video recording was on**.
+**Every report also includes:** machine model, chip, RAM, macOS version, Python and dependency versions, KAVRA version, LLM model and quantization, scene seed(s), date, repetition count, **whether video recording was on**, and the **simulation mode** (paused or real-time, §4).
 
 **Official benchmarks are run with video recording off**, since rendering and encoding consume CPU, GPU and energy.
 
 **Format:** Machine-readable JSON plus a human-readable Markdown table (exact format: see K13). Energy measurement method: see K14.
 
-**Reproducibility:** Benchmarks run with fixed seeds, the fixed command set, and a single command. Anyone can run the same command on their own Mac and get their own report. Benchmarks run over **multiple seeds** (multiple random desks) so that results don't depend on one lucky layout.
+**Reproducibility:** Benchmarks run with fixed seeds, the fixed command set, and a single command. Anyone can run the same command on their own Mac and get their own report. Benchmarks run over **multiple seeds** (multiple random desks) and **multiple repetitions**, and results are reported as rates and distributions, not as single runs (see §6.3 for why).
 
 ### 6.2 3D video
 
@@ -284,13 +312,75 @@ The simulation is rendered offscreen and saved as MP4. No screen recording, so o
 
 - **Library:** `imageio[ffmpeg]`. It ships its own ffmpeg binary via pip, so no system ffmpeg/Homebrew is needed. (Approved; pinned in `requirements.txt` when first used.)
 - **Codec:** H.264 for universal playback. H.265 is not used.
-- **Frames are tied to simulation time, not wall-clock time:** one frame every 1/FPS seconds of simulated time. Video speed is therefore identical on fast and slow machines, and the same seed produces the same video everywhere.
+- **Frames are tied to simulation time, not wall-clock time:** one frame every 1/FPS seconds of simulated time. Playback speed is therefore the same on fast and slow machines. Whether the *content* is identical depends on §6.3.
 - **Offscreen buffer:** MuJoCo's default offscreen framebuffer is 640 × 480. The scene must raise it (`<visual><global offwidth offheight>`) to at least the demo resolution, and set `offsamples` for MSAA.
 - **Cameras (v0.1):**
   - `main`: in front of the desk, slightly above, 3/4 view. Used for the demo.
-  - `top`: straight down over the desk. Used for debugging; candidate input for vision in v0.9.
+  - `top`: straight down over the desk. Used for debugging; candidate input for vision (v0.10+).
   - A wrist camera may be added later.
 - **Overlay** (the command, the LLM's plan, live metrics) belongs to v1.0 (K20).
+
+### 6.3 Determinism: what is and isn't guaranteed
+
+| Part | Guarantee |
+|---|---|
+| Scene generation | **Exact.** The same seed gives the same initial desk on any machine (depends only on KAVRA's code and the pinned NumPy version). |
+| Simulation | Repeatable on the **same machine, same MuJoCo build, same inputs**. Bit-identical results across machines or MuJoCo versions are **not** guaranteed. |
+| LLM | Benchmarks use greedy decoding (temperature 0), but MLX output on the GPU is **not** guaranteed to be bit-identical across runs, machines or versions. Once the LLM is in the loop, whole runs are not guaranteed to repeat. |
+| Video | Playback speed is machine-independent (sim-time frames). Content is identical only when the run itself repeats. |
+
+Consequence: task results are always reported over multiple seeds and repetitions (§6.1).
+
+### 6.4 Vision: known difficulties
+
+The vision phase (v0.10–v0.12) is the largest and least certain part of the roadmap:
+
+- **No off-the-shelf detector will work.** A COCO-trained detector (e.g. YOLO) does not recognize randomly colored boxes and cylinders as "notebooks" and "pens". The detector must be **trained on synthetic images rendered from the simulation**, with labels taken from the simulator.
+- **The Neural Engine is not guaranteed.** Core ML decides which compute unit runs each layer; many detection models fall back partly or fully to the GPU or CPU. The unit actually used is measured and reported, never assumed.
+- **2D detections are not 3D positions.** Getting object positions requires a **depth image** (MuJoCo can render one) plus the camera's intrinsics and extrinsics.
+- Until perception is validated against ground truth, the simulator's state remains the source of truth.
+
+### 6.5 Experiments
+
+Beyond the task metrics, two experiments are first-class outputs of the project.
+
+**E1: compute-unit contention.** *Hypothesis:* running the LLM (GPU), simulation (CPU), rendering (GPU) and detection (ANE/other) together slows each one down through shared memory bandwidth and thermals.
+
+- **Scope caveat.** In the default **paused mode** (§4) the simulation stops while the LLM runs, so LLM and physics never overlap and there is no contention to measure. E1 does **not** describe default operation; in paused mode the relevant number is simply the sequential latency.
+- E1 is therefore measured only where the workloads actually overlap:
+  1. **Real-time mode** (§4): the simulation, control loop and rendering keep running while the LLM generates.
+  2. **Synthetic concurrent load:** each workload is driven continuously on purpose (e.g. the LLM generating back-to-back while the simulation and rendering run, later the detector too), to find the worst case.
+- *Measurement:* each workload alone vs. in combination; LLM tokens/s, simulation real-time factor, control loop frequency, vision FPS and power, including sustained runs on the fanless reference machine.
+- Reports state which of the two setups was used. Results are presented as "what happens when the workloads overlap", never as a property of default operation.
+- First measured in v0.9 (LLM + simulation + rendering), extended with vision in v0.12.
+
+**E2: local LLM benchmark for robot planning.** Several small local models (3–8B, different families, MLX) run the **same command test set** on the **same seeds**. Goal: a reproducible answer to *"which small local LLM is best at robot task planning on a Mac?"* Candidate models and protocol: K9, K23. Delivered in v0.9.
+
+**Failure attribution.** A single success rate would mix the model's mistakes with the arm's. Every failed command is classified using the simulator's ground truth:
+
+| Class | Meaning | Whose fault |
+|---|---|---|
+| **Format** | Output is not valid JSON or violates the tool schema (after the allowed retries) | Model |
+| **Plan** | Output is valid, but the plan is wrong: wrong or non-existent object, wrong destination, missing or extra steps, goal not reachable | Model |
+| **Execution** | The plan is correct, but the arm fails to carry it out (grasp slip, drop, IK failure, collision) | Arm / skills |
+
+How plans are judged:
+
+- **Oracle execution.** Each plan is also run through an **oracle executor** that applies actions perfectly (e.g. moves objects to their destination kinematically, without physics). Plan correctness is decided by whether the **final state satisfies the command's goal** (e.g. "every notebook is on the shelf"), not by matching one expected action sequence, because several plans can be correct.
+- **Physical execution.** The same plan is then executed by the real arm in the simulation.
+
+**Reported per model:**
+
+| Metric | Isolates |
+|---|---|
+| Format-valid rate | the model's ability to follow the schema |
+| Plan success rate (oracle execution) | **the model's planning ability, independent of the arm** |
+| End-to-end success rate (physical execution) | the whole system |
+| Failure breakdown: format / plan / execution | where failures come from |
+| Recovery rate (v0.8 feedback loop) | the model's ability to fix failures it caused or observed |
+| Latency (TTFT, end-to-end), tokens/s, peak memory, energy per command | cost |
+
+The headline ranking of models uses the **plan success rate under oracle execution**. End-to-end numbers are reported alongside, with the execution-failure share shown explicitly, so arm failures are never counted against a model.
 
 ### Distribution across the roadmap
 
@@ -299,7 +389,9 @@ The simulation is rendered offscreen and saved as MP4. No screen recording, so o
 | v0.1 | Video recording (raw, no overlay) |
 | v0.4 | Simulation metrics |
 | v0.6 | LLM metrics, energy measurement, command test set score, first report format |
-| v0.9 | Vision metrics |
+| v0.9 | E2: multi-model LLM benchmark; E1: contention without vision |
+| v0.11 | Vision metrics, compute unit used |
+| v0.12 | E1 extended with vision |
 | v1.0 | Full benchmark with a single command + demo video with overlay |
 
 ---
@@ -325,12 +417,15 @@ Each minor version is one step on the roadmap. A version is finished only when i
 | v0.6 | Local LLM + tool calling + metrics report | "Throw the crumpled paper in the trash" → the arm does it; LLM and energy metrics appear in the report | ☐ |
 | v0.7 | Sequential, categorical and relative commands | "Put all the notebooks on the shelf", "put the leftmost pen in the pen holder" work | ☐ |
 | v0.8 | Feedback loop | If an object is dropped or a grasp fails, the model notices and retries | ☐ |
+| v0.9 | Local LLM benchmark (E2) + contention measurement (E1, no vision) | Several candidate models run the same command set on the same seeds with one command; a comparison report (success, latency, tokens/s, memory, energy) is produced | ☐ |
 
 ### Phase 3: Vision (Core ML)
 
 | Version | Scope | Done-criterion | Status |
 |---|---|---|---|
-| v0.9 | Virtual camera + Core ML object detection | Object positions and categories come from the camera, not from the simulator; vision metrics appear in the report | ☐ |
+| v0.10 | Synthetic data: camera(s), RGB + depth rendering, automatic labels from the simulator | A labeled dataset is generated from seeds with one command; labels are verified visually on samples | ☐ |
+| v0.11 | Detector training + Core ML conversion | The detector reaches the accuracy target (K16) on held-out seeds; runs as Core ML; the compute unit actually used is reported | ☐ |
+| v0.12 | 2D → 3D perception in the loop | Object positions from camera + depth are within tolerance of ground truth; the planner runs on perceived state instead of simulator state; E1 extended with vision | ☐ |
 | **v1.0** | End-to-end + benchmark + demo video + README | "Tidy up the desk" works on random desks; one command produces the report and the video; installation verified on a clean machine following the setup instructions | ☐ |
 
 ### Afterwards (not yet planned)
@@ -384,9 +479,12 @@ kavra/                      repository root
 ├── spec.md                 this document
 ├── LICENSE                 Apache-2.0
 ├── CHANGELOG.md
-├── requirements.txt        pinned dependencies
+├── pyproject.toml          package metadata, version ranges, ruff/pytest config
+├── requirements.txt        exact pins for runtime dependencies
+├── requirements-dev.txt    exact pins for development tools (+ requirements.txt)
 ├── .gitignore
-├── kavra/                  Python package
+├── .github/workflows/      CI
+├── kavra/                  Python package (version in kavra/__init__.py)
 │   ├── sim/                scene loading, seeded clutter generator, simulation loop
 │   ├── kinematics/         forward and inverse kinematics
 │   ├── control/            trajectories and controllers
@@ -408,6 +506,13 @@ kavra/                      repository root
 ```
 
 New top-level folders require approval (§0, rule 1).
+
+### Continuous integration
+
+- GitHub Actions on an Apple Silicon macOS runner, Python 3.12, on every push to `main` and every pull request.
+- Steps: install pinned dev requirements and the package, `ruff check`, `ruff format --check`, `pytest`.
+- Hosted runners may not provide the GPU/Neural Engine access that MLX and Core ML need. Tests that require them are marked and run locally; CI runs the rest. (Marking convention is set when the first such test appears.)
+- The package version lives in `kavra/__init__.py` (`__version__`) and is bumped with each release tag.
 
 ---
 
@@ -435,6 +540,13 @@ New top-level folders require approval (§0, rule 1).
 | 2026-12-03 | **K5 closed:** scene layout as in §5.2; fixed elements do not vary with the seed |
 | 2026-12-03 | **K15 closed:** video settings as in §6.2 (720p dev / 1080p demo, 30 FPS, H.264, `imageio[ffmpeg]`, sim-time frames, official benchmarks with video off) |
 | 2026-12-03 | **K18 closed:** primitive collision shapes; pocket-sized notebooks grasped from above across their width |
+| 2026-12-03 | Review fixes: arm mount described as 0.15 m in from the back edge; clutter zone clipped to the desk (0.05 m inset) and fixed-element footprints excluded by design; determinism claims limited (§6.3); compute-unit split stated as a hypothesis to measure (E1) |
+| 2026-12-03 | **K19 closed:** pens are grasped near one end, turned vertical and lowered into the pen holder; fallback to a flat pen tray if the v0.5 success rate is below a threshold |
+| 2026-12-03 | **K21 closed:** the simulation pauses while the LLM runs (default); optional real-time mode; mode recorded in every report |
+| 2026-12-03 | E1 is measured only where workloads overlap (real-time mode or synthetic concurrent load), never presented as a property of default paused operation |
+| 2026-12-03 | E2 attributes every failure to format, plan or execution; models are ranked by plan success under an oracle executor, with end-to-end results reported alongside |
+| 2026-12-03 | **K22 closed:** `pyproject.toml` (setuptools, ranges) + `requirements.txt` (exact pins) + `requirements-dev.txt`; CI with ruff and pytest on GitHub Actions (`macos-15`) |
+| 2026-12-03 | **Local LLM benchmark (E2)** becomes a first-class output, delivered in v0.9 before vision. Vision moves to v0.10–v0.12 and is split into synthetic data, detector training/Core ML, and 2D→3D perception |
 
 ---
 
@@ -452,15 +564,18 @@ Must be closed before the related version. Agents present options and a recommen
 | K6 | IK method (e.g. damped least squares), use of redundancy, position/orientation tolerance | v0.3 | Open |
 | K7 | Control method: the model's built-in position actuators, or torque + our own PID? | v0.4 | Open |
 | K8 | How model weights are downloaded and stored | v0.6 | Open |
-| K9 | LLM model (family, size, quantization) | v0.6 | Open |
+| K9 | LLM candidates: default model for v0.6; candidate set (families, sizes, quantization) for the E2 benchmark | v0.6, v0.9 | Open |
 | K10 | Tool (action) list and JSON schema | v0.6 | Open |
 | K11 | Command interface: terminal or a simple UI? | v0.6 | Open |
 | K12 | Command test set format and success criterion | v0.6 | Open |
 | K13 | Exact metric report format and storage location | v0.4 | Open |
 | K14 | Energy measurement method (e.g. `powermetrics` requires admin rights; tools that don't need it also exist) and its accuracy | v0.6 | Open |
 | K15 | Video settings and library | v0.1 | **Closed** → §6.2 |
-| K16 | Object detection model and Core ML conversion path | v0.9 | Open |
+| K16 | Vision pipeline: detector architecture, synthetic data volume, accuracy target, Core ML conversion, 2D→3D method and tolerance | v0.10–v0.12 | Open |
 | K17 | v1.0 demo scenario | v1.0 | Open |
 | K18 | Object geometry and notebook grasping | v0.1, v0.5 | **Closed** → §5.2 |
-| K19 | Pen → pen holder: reorienting the pen to vertical, pen holder opening size, tolerance | v0.5 | Open |
+| K19 | Pen → pen holder strategy | v0.5 | **Closed** → §5.2 (fallback threshold set with the v0.5 test) |
 | K20 | v1.0 visual polish: video overlay scope, mesh visuals for objects | v1.0 | Open |
+| K21 | Simulation behavior while the LLM runs | v0.6 | **Closed** → §4 (pause by default) |
+| K22 | Repository hygiene: packaging, CI | v0.1 | **Closed** → §2, §9 |
+| K23 | Benchmark protocol for E1/E2: repetitions, warm-up, cool-down between runs on the fanless machine, aggregation; E1 synthetic-load design; E2 failure classification rules, goal predicates per command, oracle executor scope, number of retries allowed for format errors | v0.9 | Open |

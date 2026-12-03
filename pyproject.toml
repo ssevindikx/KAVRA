@@ -1,0 +1,33 @@
+[build-system]
+requires = ["setuptools>=84"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "kavra"
+dynamic = ["version"]
+description = "A robot arm in MuJoCo that tidies a messy desk on natural-language commands, with local AI on Apple Silicon."
+readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+requires-python = ">=3.12"
+# Compatible version ranges. Exact, reproducible pins live in requirements.txt (see spec.md §2).
+dependencies = []
+
+[project.urls]
+Repository = "https://github.com/ssevindikx/KAVRA"
+
+[tool.setuptools.dynamic]
+version = { attr = "kavra.__version__" }
+
+[tool.setuptools.packages.find]
+include = ["kavra*"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

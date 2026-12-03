@@ -9,3 +9,4 @@ All notable changes to KAVRA are documented here. Versioning follows the rules i
 - Repository folder structure
 - Apache-2.0 license
 - README
+- Packaging (`pyproject.toml`), pinned dev tools (`requirements-dev.txt`), CI (ruff + pytest on GitHub Actions)
